@@ -6,9 +6,11 @@ mod engine;
 mod model;
 mod palette;
 mod scrollbar;
+mod sequence;
 mod text_input;
 mod theme;
 mod tray;
+mod visibility;
 
 use std::fs;
 use std::process::Command;
@@ -27,8 +29,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::engine::EngineHandle;
 use crate::model::{
-    Action, ActionStep, AppConfig, ExpandMode, Snippet, TriggerMode, parse_ohana_settings_json,
-    run_action_pipeline,
+    Action, ActionStep, AfterPasteKey, AppConfig, DelimiterKey, ExpandMode, MatchMode, Snippet,
+    TriggerMode, decode_separator, generate_id, parse_ohana_settings_json, run_action_pipeline,
 };
 use crate::palette::{PaletteView, bind_palette_keys};
 use crate::scrollbar::{FluentScrollState, fluent_scrollbar_overlay};
@@ -45,7 +47,7 @@ use crate::tray::{
 const APP_ICON_48_PNG: &[u8] = include_bytes!("../assets/app_icon_48.png");
 const APP_ICON_64_PNG: &[u8] = include_bytes!("../assets/app_icon_64.png");
 const APP_ICON_128_PNG: &[u8] = include_bytes!("../assets/app_icon_128.png");
-const APP_VERSION: &str = "2026.12.08.2";
+const APP_VERSION: &str = "202.12.12.02";
 
 #[derive(Clone)]
 struct AppIcons {
@@ -76,6 +78,64 @@ enum ActivePage {
     Actions,
     Settings,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsField {
+    Matching,
+    Delimiter,
+    EndOfList,
+    AfterPaste,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Shortcuts,
+    General,
+    Formatting,
+    SequentialPaste,
+    Appearance,
+    Files,
+}
+
+impl SettingsSection {
+    fn heading(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Shortcuts => ("\u{E765}", "Atajos y acciones"),
+            Self::General => ("\u{E713}", "Inicio y acceso rápido"),
+            Self::Formatting => ("\u{E8E4}", "Formato de texto"),
+            Self::SequentialPaste => ("\u{E77F}", "Pegar uno por uno"),
+            Self::Appearance => ("\u{E790}", "Apariencia"),
+            Self::Files => ("\u{E8B7}", "Archivos de configuración"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingChoice {
+    Matching(MatchMode),
+    Delimiter(DelimiterKey),
+    Cycle(bool),
+    AfterPaste(AfterPasteKey),
+}
+
+impl SettingChoice {
+    /// Replace only this preference and return its old value for rollback.
+    fn replace(self, config: &mut AppConfig) -> Self {
+        use std::mem::replace;
+        match self {
+            Self::Matching(mode) => Self::Matching(replace(&mut config.match_mode, mode)),
+            Self::Delimiter(key) => Self::Delimiter(replace(&mut config.delimiter_key, key)),
+            Self::Cycle(cycle) => Self::Cycle(replace(
+                &mut config.action_format.paste_one_by_one.cycle,
+                cycle,
+            )),
+            Self::AfterPaste(key) => Self::AfterPaste(replace(
+                &mut config.action_format.paste_one_by_one.after_paste,
+                key,
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +202,49 @@ impl ResponsiveLayout {
     }
 }
 
+// Keep the input and its focus with the step when it moves in the editor.
+struct DraftStep {
+    step: ActionStep,
+    separator: Option<Entity<TextInput>>,
+}
+
+impl DraftStep {
+    fn new(step: ActionStep, cx: &mut Context<UnirApp>) -> Self {
+        let separator = step.separator().map(|raw| {
+            let placeholder = if matches!(step, ActionStep::TO_LINE { .. }) {
+                "Sin separador"
+            } else {
+                "Obligatorio"
+            };
+            let input = cx.new(|cx| {
+                let mut field = TextInput::new(generate_id(), placeholder, cx).with_monospace();
+                field.set_text(raw, cx);
+                field
+            });
+            cx.observe(&input, |this, _, cx| {
+                this.action_feedback = None;
+                cx.notify();
+            })
+            .detach();
+            input
+        });
+        Self { step, separator }
+    }
+
+    fn value(&self, cx: &App) -> ActionStep {
+        let mut step = self.step.clone();
+        if let Some(input) = &self.separator {
+            match &mut step {
+                ActionStep::TO_LINE { separator } | ActionStep::TO_COLUMN { separator } => {
+                    *separator = input.read(cx).text();
+                }
+                _ => unreachable!("only separator steps have a text field"),
+            }
+        }
+        step
+    }
+}
+
 struct UnirApp {
     config: AppConfig,
     engine: Arc<EngineHandle>,
@@ -163,13 +266,14 @@ struct UnirApp {
     selected_action_id: Option<String>,
     action_search_input: Entity<TextInput>,
     action_trigger_input: Entity<TextInput>,
-    draft_action_steps: Vec<ActionStep>,
+    draft_action_steps: Vec<DraftStep>,
     draft_action_trigger_mode: TriggerMode,
     draft_action_enabled: bool,
-    step_dropdown_open: bool,
+    step_dropdown: Option<FluentScrollState>,
 
     sql_in_list_max_input: Entity<TextInput>,
     to_line_max_input: Entity<TextInput>,
+    settings_menu: Option<(SettingsField, usize)>,
 
     draft_mode: ExpandMode,
     draft_trigger_mode: TriggerMode,
@@ -179,7 +283,7 @@ struct UnirApp {
 
     feedback: Option<(String, bool)>,
     action_feedback: Option<(String, bool)>,
-    settings_feedback: Option<(String, bool)>,
+    settings_feedback: Option<(SettingsSection, String, bool)>,
 
     list_scroll_handle: UniformListScrollHandle,
     list_scroll: FluentScrollState,
@@ -198,8 +302,18 @@ impl UnirApp {
         own_hwnd: isize,
         app_icons: AppIcons,
         palette_window: WindowHandle<PaletteView>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.step_dropdown = None;
+                this.settings_menu = None;
+                cx.notify();
+            }
+        })
+        .detach();
+
         let search_input =
             cx.new(|cx| TextInput::new("input-search-snippets", "Buscar atajo o texto...", cx));
         cx.observe(&search_input, |this, _, cx| {
@@ -310,9 +424,10 @@ impl UnirApp {
             draft_action_steps: Vec::new(),
             draft_action_trigger_mode: TriggerMode::Immediate,
             draft_action_enabled: true,
-            step_dropdown_open: false,
+            step_dropdown: None,
             sql_in_list_max_input,
             to_line_max_input,
+            settings_menu: None,
             draft_mode: ExpandMode::PASTE,
             draft_trigger_mode: TriggerMode::Immediate,
             draft_enabled: true,
@@ -340,7 +455,10 @@ impl UnirApp {
         cx.spawn(async move |this, cx| {
             while let Ok(cmd) = tray_rx.recv_async().await {
                 let _ = this.update(cx, |app, cx| match cmd {
-                    TrayCommand::ShowWindow => {
+                    TrayCommand::ShowWindow(requested_at) => {
+                        if !visibility::accepts_request(requested_at) {
+                            return;
+                        }
                         show_and_focus_window(app.own_hwnd);
                         cx.activate(true);
                         cx.notify();
@@ -360,7 +478,10 @@ impl UnirApp {
         let palette_rx = app.engine.palette_receiver();
         let palette_handle = app.palette_window;
         cx.spawn(async move |_this, cx| {
-            while let Ok(prev_fg_hwnd) = palette_rx.recv_async().await {
+            while let Ok((prev_fg_hwnd, requested_at)) = palette_rx.recv_async().await {
+                if !visibility::accepts_request(requested_at) {
+                    continue;
+                }
                 let _ = palette_handle.update(cx, |view, window, cx| {
                     view.open_or_toggle(prev_fg_hwnd, window, cx);
                 });
@@ -414,13 +535,13 @@ impl UnirApp {
         }
         if trigger.chars().any(|c| c.is_whitespace()) {
             self.feedback = Some((
-                "El atajo no puede contener espacios. Usa activación por delimitador si deseas dispararlo con Espacio.".into(),
+                "El atajo no puede contener espacios.".into(),
                 true,
             ));
             cx.notify();
             return;
         }
-        if self.draft_mode.requires_value() && replacement.is_empty() {
+        if replacement.is_empty() {
             self.feedback = Some((
                 format!(
                     "El modo {} requiere un texto a insertar.",
@@ -519,10 +640,14 @@ impl UnirApp {
     fn select_action(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(action) = self.config.actions.iter().find(|a| a.id == id).cloned() {
             self.selected_action_id = Some(action.id);
-            self.draft_action_steps = action.steps;
+            self.draft_action_steps = action
+                .steps
+                .into_iter()
+                .map(|step| DraftStep::new(step, cx))
+                .collect();
             self.draft_action_trigger_mode = action.trigger_mode;
             self.draft_action_enabled = action.enabled;
-            self.step_dropdown_open = false;
+            self.step_dropdown = None;
             self.action_trigger_input
                 .update(cx, |input, cx| input.set_text(action.trigger, cx));
             self.action_feedback = None;
@@ -535,7 +660,7 @@ impl UnirApp {
         self.draft_action_steps = Vec::new();
         self.draft_action_trigger_mode = TriggerMode::Immediate;
         self.draft_action_enabled = true;
-        self.step_dropdown_open = false;
+        self.step_dropdown = None;
         self.action_trigger_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.action_feedback = None;
@@ -545,8 +670,20 @@ impl UnirApp {
     }
 
     fn add_draft_step(&mut self, step: ActionStep, cx: &mut Context<Self>) {
-        self.draft_action_steps.push(step);
-        self.step_dropdown_open = false;
+        let mut index = self.draft_action_steps.len();
+        if self
+            .draft_action_steps
+            .last()
+            .is_some_and(|draft| draft.step == ActionStep::PASTE_ONE_BY_ONE)
+        {
+            if step == ActionStep::PASTE_ONE_BY_ONE {
+                return;
+            }
+            index -= 1;
+        }
+        self.draft_action_steps
+            .insert(index, DraftStep::new(step, cx));
+        self.step_dropdown = None;
         self.action_feedback = None;
         cx.notify();
     }
@@ -560,17 +697,29 @@ impl UnirApp {
     }
 
     fn move_draft_step_up(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx > 0 && idx < self.draft_action_steps.len() {
+        if idx > 0
+            && idx < self.draft_action_steps.len()
+            && self.draft_action_steps[idx].step != ActionStep::PASTE_ONE_BY_ONE
+        {
             self.draft_action_steps.swap(idx - 1, idx);
             cx.notify();
         }
     }
 
     fn move_draft_step_down(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx + 1 < self.draft_action_steps.len() {
+        if idx + 1 < self.draft_action_steps.len()
+            && self.draft_action_steps[idx + 1].step != ActionStep::PASTE_ONE_BY_ONE
+        {
             self.draft_action_steps.swap(idx, idx + 1);
             cx.notify();
         }
+    }
+
+    fn draft_steps(&self, cx: &App) -> Vec<ActionStep> {
+        self.draft_action_steps
+            .iter()
+            .map(|step| step.value(cx))
+            .collect()
     }
 
     fn save_current_action(&mut self, cx: &mut Context<Self>) {
@@ -583,17 +732,21 @@ impl UnirApp {
         }
         if trigger.chars().any(|c| c.is_whitespace()) {
             self.action_feedback = Some((
-                "El atajo no puede contener espacios. Usa activación por delimitador si deseas dispararlo con Espacio.".into(),
+                "El atajo no puede contener espacios.".into(),
                 true,
             ));
             cx.notify();
             return;
         }
         if self.draft_action_steps.is_empty() {
-            self.action_feedback = Some((
-                "Agrega al menos un paso antes de guardar.".into(),
-                true,
-            ));
+            self.action_feedback = Some(("Agrega al menos un paso antes de guardar.".into(), true));
+            cx.notify();
+            return;
+        }
+
+        let steps = self.draft_steps(cx);
+        if let Err(err) = steps.iter().try_for_each(ActionStep::validate) {
+            self.action_feedback = Some((err, true));
             cx.notify();
             return;
         }
@@ -616,24 +769,16 @@ impl UnirApp {
         }
 
         if let Some(selected_id) = self.selected_action_id.clone() {
-            if let Some(existing) = self
-                .config
-                .actions
-                .iter_mut()
-                .find(|a| a.id == selected_id)
-            {
+            if let Some(existing) = self.config.actions.iter_mut().find(|a| a.id == selected_id) {
                 existing.trigger = trigger.clone();
-                existing.steps = self.draft_action_steps.clone();
+                existing.steps = steps;
                 existing.trigger_mode = self.draft_action_trigger_mode;
                 existing.enabled = self.draft_action_enabled;
             }
             self.action_feedback = Some((format!("Acción '{trigger}' guardada."), false));
         } else {
-            let mut new_action = Action::new(
-                trigger.clone(),
-                self.draft_action_steps.clone(),
-                self.draft_action_trigger_mode,
-            );
+            let mut new_action =
+                Action::new(trigger.clone(), steps, self.draft_action_trigger_mode);
             new_action.enabled = self.draft_action_enabled;
             let new_id = new_action.id.clone();
             self.config.actions.push(new_action);
@@ -641,7 +786,7 @@ impl UnirApp {
             self.action_feedback = Some((format!("Acción '{trigger}' creada y activa."), false));
         }
 
-        self.step_dropdown_open = false;
+        self.step_dropdown = None;
         self.sync_and_persist(cx);
         cx.notify();
     }
@@ -669,8 +814,11 @@ impl UnirApp {
     fn open_settings_folder(&mut self, cx: &mut Context<Self>) {
         let dir = AppConfig::settings_dir();
         if fs::create_dir_all(&dir).is_err() {
-            self.settings_feedback =
-                Some(("No se pudo preparar la carpeta de configuración.".into(), true));
+            self.settings_feedback = Some((
+                SettingsSection::Files,
+                "No se pudo preparar la carpeta de configuración.".into(),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -679,11 +827,18 @@ impl UnirApp {
         }
         match Command::new("explorer").arg(&dir).spawn() {
             Ok(_) => {
-                self.settings_feedback = Some(("Carpeta de configuración abierta.".into(), false));
+                self.settings_feedback = Some((
+                    SettingsSection::Files,
+                    "Carpeta de configuración abierta.".into(),
+                    false,
+                ));
             }
             Err(_) => {
-                self.settings_feedback =
-                    Some(("No se pudo abrir la carpeta de configuración.".into(), true));
+                self.settings_feedback = Some((
+                    SettingsSection::Files,
+                    "No se pudo abrir la carpeta de configuración.".into(),
+                    true,
+                ));
             }
         }
         cx.notify();
@@ -692,8 +847,11 @@ impl UnirApp {
     fn load_ohana_config(&mut self, cx: &mut Context<Self>) {
         let ohana_path = AppConfig::ohana_settings_path();
         let Ok(raw) = fs::read_to_string(&ohana_path) else {
-            self.settings_feedback =
-                Some(("No se encontró la configuración de Ohana.".into(), true));
+            self.settings_feedback = Some((
+                SettingsSection::Files,
+                "No se encontró la configuración de Ohana.".into(),
+                true,
+            ));
             cx.notify();
             return;
         };
@@ -725,13 +883,14 @@ impl UnirApp {
                 }
 
                 self.settings_feedback = Some((
+                    SettingsSection::Files,
                     format!("Se importaron {count} atajo(s) desde Ohana."),
                     false,
                 ));
                 cx.notify();
             }
             Err(err) => {
-                self.settings_feedback = Some((err, true));
+                self.settings_feedback = Some((SettingsSection::Files, err, true));
                 cx.notify();
             }
         }
@@ -741,11 +900,14 @@ impl UnirApp {
         match self.config.to_pretty_json() {
             Ok(json) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(json));
-                self.settings_feedback =
-                    Some(("Configuración copiada al portapapeles.".into(), false));
+                self.settings_feedback = Some((
+                    SettingsSection::Files,
+                    "Configuración copiada al portapapeles.".into(),
+                    false,
+                ));
             }
             Err(err) => {
-                self.settings_feedback = Some((err, true));
+                self.settings_feedback = Some((SettingsSection::Files, err, true));
             }
         }
         cx.notify();
@@ -757,7 +919,8 @@ impl UnirApp {
             self.page_transition = PageTransition::Pending;
         }
         self.mode_dropdown_open = false;
-        self.step_dropdown_open = false;
+        self.step_dropdown = None;
+        self.settings_menu = None;
         cx.notify();
     }
 
@@ -767,6 +930,7 @@ impl UnirApp {
         self.engine.set_global_enabled(next);
         let _ = self.config.save();
         self.settings_feedback = Some((
+            SettingsSection::Shortcuts,
             if next {
                 "Atajos activados.".into()
             } else {
@@ -783,6 +947,7 @@ impl UnirApp {
             Ok(()) => {
                 self.autostart_enabled = target;
                 self.settings_feedback = Some((
+                    SettingsSection::General,
                     if target {
                         "Unir iniciará automáticamente en la bandeja al encender Windows."
                             .into()
@@ -793,7 +958,7 @@ impl UnirApp {
                 ));
             }
             Err(err) => {
-                self.settings_feedback = Some((err, true));
+                self.settings_feedback = Some((SettingsSection::General, err, true));
             }
         }
         cx.notify();
@@ -812,6 +977,7 @@ impl UnirApp {
         }
 
         self.settings_feedback = Some((
+            SettingsSection::General,
             if next {
                 "Paleta rápida activada.".into()
             } else {
@@ -830,6 +996,37 @@ impl UnirApp {
         cx.notify();
     }
 
+    fn apply_choice(&mut self, choice: SettingChoice, cx: &mut Context<Self>) {
+        self.settings_menu = None;
+        let previous = choice.replace(&mut self.config);
+        if previous == choice {
+            cx.notify();
+            return;
+        }
+        if let Err(err) = self.config.save() {
+            previous.replace(&mut self.config);
+            let section = match choice {
+                SettingChoice::Matching(_) | SettingChoice::Delimiter(_) => {
+                    SettingsSection::Shortcuts
+                }
+                SettingChoice::Cycle(_) | SettingChoice::AfterPaste(_) => {
+                    SettingsSection::SequentialPaste
+                }
+            };
+            self.settings_feedback = Some((section, err, true));
+        } else {
+            match choice {
+                SettingChoice::Matching(mode) => self.engine.set_match_mode(mode),
+                SettingChoice::Delimiter(key) => self.engine.set_delimiter_key(key),
+                SettingChoice::Cycle(_) | SettingChoice::AfterPaste(_) => {
+                    self.engine.update_action_format(self.config.action_format);
+                }
+            }
+            self.settings_feedback = None;
+        }
+        cx.notify();
+    }
+
     fn set_appearance_pref(&mut self, pref: ThemePreference, cx: &mut Context<Self>) {
         set_theme_preference(pref);
         self.search_input.update(cx, |_, cx| cx.notify());
@@ -837,6 +1034,13 @@ impl UnirApp {
         self.replacement_input.update(cx, |_, cx| cx.notify());
         self.action_search_input.update(cx, |_, cx| cx.notify());
         self.action_trigger_input.update(cx, |_, cx| cx.notify());
+        for input in self
+            .draft_action_steps
+            .iter()
+            .filter_map(|draft| draft.separator.as_ref())
+        {
+            input.update(cx, |_, cx| cx.notify());
+        }
         self.sql_in_list_max_input.update(cx, |_, cx| cx.notify());
         self.to_line_max_input.update(cx, |_, cx| cx.notify());
         let _ = self
@@ -867,9 +1071,17 @@ impl UnirApp {
         self.replacement_input.update(cx, |_, cx| cx.notify());
         self.action_search_input.update(cx, |_, cx| cx.notify());
         self.action_trigger_input.update(cx, |_, cx| cx.notify());
+        for input in self
+            .draft_action_steps
+            .iter()
+            .filter_map(|draft| draft.separator.as_ref())
+        {
+            input.update(cx, |_, cx| cx.notify());
+        }
         self.sql_in_list_max_input.update(cx, |_, cx| cx.notify());
         self.to_line_max_input.update(cx, |_, cx| cx.notify());
         self.settings_feedback = Some((
+            SettingsSection::Appearance,
             if next {
                 "Transparencia activada.".into()
             } else {
@@ -1110,14 +1322,7 @@ impl UnirApp {
                                             let uses_cur = snippet.uses_cursor();
 
                                             let single_line = snippet.replacement.replace('\n', " ↵ ");
-                                            let preview = if snippet.mode == ExpandMode::JOIN_ROWS {
-                                                let sep = if snippet.replacement.is_empty() {
-                                                    ","
-                                                } else {
-                                                    &snippet.replacement
-                                                };
-                                                format!("Separador: '{}'", sep.replace('\n', "\\n"))
-                                            } else if single_line.chars().count() > 36 {
+                                            let preview = if single_line.chars().count() > 36 {
                                                 let cut: String =
                                                     single_line.chars().take(36).collect();
                                                 format!("{cut}…")
@@ -1132,9 +1337,6 @@ impl UnirApp {
                                                 ),
                                                 ExpandMode::WRITING => {
                                                     (theme.badge_writing_bg, theme.badge_writing_fg)
-                                                }
-                                                ExpandMode::JOIN_ROWS => {
-                                                    (theme.badge_join_bg, theme.badge_join_fg)
                                                 }
                                             };
 
@@ -1218,7 +1420,7 @@ impl UnirApp {
                                                                                     ),
                                                                             )
                                                                             .child(fluent_badge(
-                                                                                snippet.mode.short_label(),
+                                                                                snippet.mode.code_name(),
                                                                                 mode_bg,
                                                                                 mode_fg,
                                                                             )),
@@ -1401,7 +1603,7 @@ impl UnirApp {
                 .child(fluent_radio_option(
                     "trig-delim",
                     "Tras delimitador",
-                    "Al pulsar Espacio, Tab o Enter.",
+                    format!("Al pulsar {}.", self.config.delimiter_key.label()),
                     self.draft_trigger_mode == TriggerMode::OnDelimiter,
                     theme,
                     cx.listener(|this, _, _, cx| {
@@ -1485,7 +1687,7 @@ impl UnirApp {
                     )
                     // Card 2: Trigger + Mode Select
                     .child(trigger_mode_card)
-                    // Card 3: Textarea (enabled for PASTE, WRITING, and JOIN_ROWS separator)
+                    // Card 3: Replacement text
                     .child(
                         fluent_card(theme)
                             .flex()
@@ -1498,46 +1700,38 @@ impl UnirApp {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
-                                    .child(fluent_field_label(
-                                        if self.draft_mode == ExpandMode::JOIN_ROWS {
-                                            "Separador de filas"
-                                        } else {
-                                            "Texto a insertar"
-                                        },
-                                        theme,
-                                    ))
-                                    .when(self.draft_mode != ExpandMode::JOIN_ROWS, |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(fluent_subtle_chip(
-                                                    "btn-insert-value",
-                                                    "+ ${value}",
+                                    .child(fluent_field_label("Texto a insertar", theme))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(fluent_subtle_chip(
+                                                "btn-insert-value",
+                                                "+ ${value}",
+                                                theme,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.insert_token_into_replacement(
+                                                        "${value}", window, cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .when(self.draft_mode == ExpandMode::PASTE, |el| {
+                                                el.child(fluent_subtle_chip(
+                                                    "btn-insert-cursor",
+                                                    "+ ${cursor}",
                                                     theme,
                                                     cx.listener(|this, _, window, cx| {
                                                         this.insert_token_into_replacement(
-                                                            "${value}", window, cx,
+                                                            "${cursor}", window, cx,
                                                         );
                                                     }),
                                                 ))
-                                                .when(self.draft_mode == ExpandMode::PASTE, |el| {
-                                                    el.child(fluent_subtle_chip(
-                                                        "btn-insert-cursor",
-                                                        "+ ${cursor}",
-                                                        theme,
-                                                        cx.listener(|this, _, window, cx| {
-                                                            this.insert_token_into_replacement(
-                                                                "${cursor}", window, cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                }),
-                                        )
-                                    }),
+                                            }),
+                                    ),
                             )
+
                             .child(self.replacement_input.clone())
                             .child(
                                 div()
@@ -1546,7 +1740,6 @@ impl UnirApp {
                                     .child(match self.draft_mode {
                                         ExpandMode::PASTE => "Usa ${value} para el portapapeles y ${cursor} para ubicar el cursor.",
                                         ExpandMode::WRITING => "Usa ${value} para escribir el contenido del portapapeles.",
-                                        ExpandMode::JOIN_ROWS => "Texto para separar cada fila (si queda vacío usa ',').",
                                     }),
                             ),
                     )
@@ -1673,6 +1866,105 @@ impl UnirApp {
             )
             // Responsive Split / Stack Body
             .child(split_body.child(list_card).child(editor_pane))
+    }
+
+    fn step_menu(
+        theme: FluentTheme,
+        sequential: bool,
+        scroll: FluentScrollState,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let items = ActionStep::all()
+            .into_iter()
+            .filter(|step| !sequential || *step != ActionStep::PASTE_ONE_BY_ONE)
+            .enumerate()
+            .map(|(i, step)| {
+                let label = step.label();
+                let description = step.description();
+                div()
+                    .id(("action-step-opt", i))
+                    .flex_shrink_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(theme.flyout_bg)
+                    .hover(move |s| s.bg(theme.nav_hover_bg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_draft_step(step.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(description),
+                            ),
+                    )
+            });
+
+        let width = px(340.0);
+        let menu = div()
+            .relative()
+            .w(width)
+            .flex_shrink_0()
+            .occlude()
+            .rounded(px(6.0))
+            .bg(theme.flyout_bg)
+            .border_1()
+            .border_color(theme.flyout_border)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.step_dropdown = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("action-step-menu")
+                    .w_full()
+                    .max_h(px(230.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll.handle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(5.0))
+                    .pr(px(13.0))
+                    .children(items),
+            )
+            .child(fluent_scrollbar_overlay(scroll));
+
+        // Align with the button's right edge and flip above it near the window bottom.
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(width)
+            .child(
+                deferred(
+                    gpui::anchored()
+                        .offset(point(px(0.0), px(36.0)))
+                        .child(menu),
+                )
+                .with_priority(20),
+            )
     }
 
     fn render_actions_page(
@@ -1810,57 +2102,18 @@ impl UnirApp {
             })
             .collect();
 
-        let step_dropdown_items: Vec<_> = ActionStep::all()
-            .into_iter()
-            .enumerate()
-            .map(|(i, step)| {
-                div()
-                    .id(("action-step-opt", i))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(theme.flyout_bg)
-                    .hover(move |s| s.bg(theme.nav_hover_bg))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.add_draft_step(step, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(step.label()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(step.description()),
-                            ),
-                    )
-            })
-            .collect();
+        let steps = self.draft_steps(cx);
+        let sequential = steps.last() == Some(&ActionStep::PASTE_ONE_BY_ONE);
+        let menu_open = self.step_dropdown.is_some();
 
-        let total_steps = self.draft_action_steps.len();
-        let pipeline_rows: Vec<_> = self
-            .draft_action_steps
-            .iter()
+        let total_steps = steps.len();
+        let pipeline_rows: Vec<_> = steps.iter()
             .enumerate()
             .map(|(idx, step)| {
-                let can_up = idx > 0;
-                let can_down = idx + 1 < total_steps;
+                let can_up = idx > 0 && *step != ActionStep::PASTE_ONE_BY_ONE;
+                let can_down = idx + 1 < total_steps
+                    && steps[idx + 1] != ActionStep::PASTE_ONE_BY_ONE;
+                let separator = self.draft_action_steps[idx].separator.clone();
 
                 div()
                     .id(("pipeline-step-row", idx))
@@ -1873,148 +2126,195 @@ impl UnirApp {
                     .border_1()
                     .border_color(theme.card_border)
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap(px(8.0))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .w_full()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .size(px(22.0))
-                                    .rounded_full()
-                                    .bg(theme.accent_subtle_bg)
-                                    .text_color(theme.accent_subtle_text)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .font_family("Consolas")
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(format!("{}", idx + 1)),
-                            )
+                            .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
+                                    .items_center()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child(step.label()),
+                                            .size(px(22.0))
+                                            .rounded_full()
+                                            .bg(theme.accent_subtle_bg)
+                                            .text_color(theme.accent_subtle_text)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .font_family("Consolas")
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(format!("{}", idx + 1)),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(step.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(step.description()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id(("step-up", idx))
+                                            .size(px(26.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.control_bg)
+                                            .border_1()
+                                            .border_color(theme.control_border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_size(px(11.0))
-                                            .text_color(theme.text_secondary)
-                                            .child(step.description()),
+                                            .text_color(if can_up {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_tertiary
+                                            })
+                                            .when(can_up, |el| {
+                                                el.hover(move |s| s.bg(theme.control_hover))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.move_draft_step_up(idx, cx);
+                                                    }))
+                                            })
+                                            .child("↑"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("step-down", idx))
+                                            .size(px(26.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.control_bg)
+                                            .border_1()
+                                            .border_color(theme.control_border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .text_color(if can_down {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_tertiary
+                                            })
+                                            .when(can_down, |el| {
+                                                el.hover(move |s| s.bg(theme.control_hover))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.move_draft_step_down(idx, cx);
+                                                    }))
+                                            })
+                                            .child("↓"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("step-del", idx))
+                                            .size(px(26.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.control_bg)
+                                            .hover(move |s| s.bg(theme.critical_bg))
+                                            .border_1()
+                                            .border_color(theme.control_border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.critical_fg)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_draft_step(idx, cx);
+                                            }))
+                                            .child("✕"),
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id(("step-up", idx))
-                                    .size(px(26.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.control_bg)
-                                    .border_1()
-                                    .border_color(theme.control_border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.0))
-                                    .text_color(if can_up {
-                                        theme.text_primary
-                                    } else {
-                                        theme.text_tertiary
-                                    })
-                                    .when(can_up, |el| {
-                                        el.hover(move |s| s.bg(theme.control_hover))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.move_draft_step_up(idx, cx);
-                                            }))
-                                    })
-                                    .child("↑"),
-                            )
-                            .child(
-                                div()
-                                    .id(("step-down", idx))
-                                    .size(px(26.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.control_bg)
-                                    .border_1()
-                                    .border_color(theme.control_border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.0))
-                                    .text_color(if can_down {
-                                        theme.text_primary
-                                    } else {
-                                        theme.text_tertiary
-                                    })
-                                    .when(can_down, |el| {
-                                        el.hover(move |s| s.bg(theme.control_hover))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.move_draft_step_down(idx, cx);
-                                            }))
-                                    })
-                                    .child("↓"),
-                            )
-                            .child(
-                                div()
-                                    .id(("step-del", idx))
-                                    .size(px(26.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.control_bg)
-                                    .hover(move |s| s.bg(theme.critical_bg))
-                                    .border_1()
-                                    .border_color(theme.control_border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.critical_fg)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_draft_step(idx, cx);
-                                    }))
-                                    .child("✕"),
-                            ),
-                    )
+                    .when_some(separator, |row, input| {
+                        let error = step.validate().err();
+                        let hint = if matches!(step, ActionStep::TO_LINE { .. }) {
+                            r"\t para tabulación, \s para espacio. Deja el campo vacío para unir sin separador."
+                        } else {
+                            r"\t para tabulación, \s para espacio. También puedes usar varios caracteres, como ||."
+                        };
+                        row.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(10.0))
+                                .pt(px(8.0))
+                                .border_t_1()
+                                .border_color(theme.card_border)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(fluent_field_label("Separador", theme))
+                                        .child(div().w(px(126.0)).child(input)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(142.0))
+                                        .text_size(px(11.5))
+                                        .text_color(if error.is_some() { theme.critical_fg } else { theme.text_secondary })
+                                        .child(error.unwrap_or_else(|| hint.into())),
+                                ),
+                        )
+                    })
+
             })
             .collect();
 
-        // Live preview sample depending on first step
-        let sample_input = if self.draft_action_steps.first() == Some(&ActionStep::FORMAT_JSON) {
-            "{\"app\":\"Unir\",\"ok\":true,\"items\":[1,2]}"
+        // Model a horizontal selection when the first conversion splits columns.
+        let sample_input = if steps.first() == Some(&ActionStep::FORMAT_JSON) {
+            r#"{"app":"Unir","ok":true,"items":[1,2]}"#.to_owned()
+        } else if let Some(ActionStep::TO_COLUMN { separator }) =
+            steps.iter().find(|step| step.separator().is_some())
+        {
+            let sep = decode_separator(separator);
+            format!("SN003{sep}SN001{sep}SN002\nSN001{sep}SN003")
+        } else if sequential {
+            "SN003\nSN001\nSN002\nSN001\nSN003".to_owned()
         } else {
-            "pera\nmanzana\npera\nbanana"
+            "pera\nmanzana\npera\nbanana".to_owned()
         };
-        let preview_result = if self.draft_action_steps.is_empty() {
+        let preview_result = if steps.is_empty() {
             Err("Agrega uno o más pasos para ver la vista previa en vivo.".to_string())
         } else {
-            run_action_pipeline(
-                &self.draft_action_steps,
-                sample_input,
-                self.config.action_format,
-            )
+            run_action_pipeline(&steps, &sample_input, self.config.action_format)
         };
+
 
         let mut list_card = div()
             .flex()
@@ -2157,7 +2457,7 @@ impl UnirApp {
                 .child(fluent_radio_option(
                     "act-trig-delim",
                     "Tras delimitador",
-                    "Al pulsar Espacio, Tab o Enter.",
+                    format!("Al pulsar {}.", self.config.delimiter_key.label()),
                     self.draft_action_trigger_mode == TriggerMode::OnDelimiter,
                     theme,
                     cx.listener(|this, _, _, cx| {
@@ -2185,6 +2485,12 @@ impl UnirApp {
                     .child(
                         div()
                             .id("action-editor-scroll")
+                            .when(menu_open, |el| {
+                                el.on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                                    this.step_dropdown = None;
+                                    cx.notify();
+                                }))
+                            })
                             .flex_1()
                             .min_h(px(0.0))
                             .pr(px(12.0))
@@ -2310,7 +2616,7 @@ impl UnirApp {
                                                             .bg(theme.control_bg)
                                                             .hover(move |s| s.bg(theme.control_hover))
                                                             .border_1()
-                                                            .border_color(if self.step_dropdown_open {
+                                                            .border_color(if menu_open {
                                                                 theme.accent
                                                             } else {
                                                                 theme.control_border
@@ -2322,41 +2628,20 @@ impl UnirApp {
                                                             .text_size(px(12.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(theme.text_primary)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.step_dropdown_open =
-                                                                    !this.step_dropdown_open;
-                                                                cx.notify();
-                                                            }))
-                                                            .child("+ Agregar paso")
-                                                            .child(if self.step_dropdown_open {
-                                                                "▴"
-                                                            } else {
-                                                                "▾"
-                                                            }),
-                                                    )
-                                                    .when(self.step_dropdown_open, |el| {
-                                                        el.child(
-                                                            deferred(
-                                                                div()
-                                                                    .absolute()
-                                                                    .top(px(36.0))
-                                                                    .right_0()
-                                                                    .w(px(340.0))
-                                                                    .p(px(5.0))
-                                                                    .rounded(px(6.0))
-                                                                    .bg(theme.flyout_bg)
-                                                                    .border_1()
-                                                                    .border_color(
-                                                                        theme.flyout_border,
-                                                                    )
-                                                                    .shadow_lg()
-                                                                    .flex()
-                                                                    .flex_col()
-                                                                    .gap(px(2.0))
-                                                                    .children(step_dropdown_items),
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    // Outside-click capture runs before this handler.
+                                                                    this.step_dropdown = (!menu_open)
+                                                                        .then(FluentScrollState::new);
+                                                                    cx.notify();
+                                                                }),
                                                             )
-                                                            .with_priority(20),
-                                                        )
+                                                            .child("+ Agregar paso")
+                                                            .child(if menu_open { "▴" } else { "▾" }),
+                                                    )
+                                                    .when_some(self.step_dropdown.clone(), |el, scroll| {
+                                                        el.child(Self::step_menu(theme, sequential, scroll, cx))
                                                     }),
                                             ),
                                     )
@@ -2407,7 +2692,7 @@ impl UnirApp {
                                                     .font_family("Consolas")
                                                     .text_size(px(11.5))
                                                     .text_color(theme.text_secondary)
-                                                    .child(sample_input),
+                                                    .child(sample_input.replace('\t', "  ⇥  ")),
                                             ),
                                     )
                                     .child(
@@ -2419,7 +2704,11 @@ impl UnirApp {
                                                 div()
                                                     .text_size(px(11.0))
                                                     .text_color(theme.text_tertiary)
-                                                    .child("Resultado:"),
+                                                    .child(if sequential {
+                                                        "Orden de pegado · Una fila por ejecución"
+                                                    } else {
+                                                        "Resultado:"
+                                                    }),
                                             )
                                             .child(match preview_result {
                                                 Ok(output) => div()
@@ -2433,7 +2722,7 @@ impl UnirApp {
                                                     .font_family("Consolas")
                                                     .text_size(px(11.5))
                                                     .text_color(theme.text_primary)
-                                                    .child(output),
+                                                    .child(output.replace('\t', "  ⇥  ")),
                                                 Err(err) => div()
                                                     .w_full()
                                                     .px(px(10.0))
@@ -2556,50 +2845,462 @@ impl UnirApp {
             .child(split_body.child(list_card).child(editor_pane))
     }
 
+    fn settings_select(
+        &self,
+        field: SettingsField,
+        theme: FluentTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let options = self.config.action_format.paste_one_by_one;
+        let (id, current, choices) = match field {
+            SettingsField::Matching => (
+                "trigger-match-mode",
+                SettingChoice::Matching(self.config.match_mode),
+                vec![
+                    (
+                        "Inicio de palabra",
+                        SettingChoice::Matching(MatchMode::WordStart),
+                    ),
+                    (
+                        "Cualquier posición",
+                        SettingChoice::Matching(MatchMode::Anywhere),
+                    ),
+                ],
+            ),
+            SettingsField::Delimiter => (
+                "trigger-delimiter",
+                SettingChoice::Delimiter(self.config.delimiter_key),
+                DelimiterKey::ALL
+                    .into_iter()
+                    .map(|key| (key.label(), SettingChoice::Delimiter(key)))
+                    .collect(),
+            ),
+            SettingsField::EndOfList => (
+                "paste-end",
+                SettingChoice::Cycle(options.cycle),
+                vec![
+                    ("Volver al inicio", SettingChoice::Cycle(true)),
+                    ("Detener el recorrido", SettingChoice::Cycle(false)),
+                ],
+            ),
+            SettingsField::AfterPaste => (
+                "paste-key",
+                SettingChoice::AfterPaste(options.after_paste),
+                vec![
+                    ("Ninguna", SettingChoice::AfterPaste(AfterPasteKey::None)),
+                    ("Enter", SettingChoice::AfterPaste(AfterPasteKey::Enter)),
+                    ("Tab", SettingChoice::AfterPaste(AfterPasteKey::Tab)),
+                    (
+                        "Flecha abajo",
+                        SettingChoice::AfterPaste(AfterPasteKey::Down),
+                    ),
+                ],
+            ),
+        };
+        let selected = choices
+            .iter()
+            .position(|(_, value)| *value == current)
+            .unwrap_or(0);
+        let highlighted = self
+            .settings_menu
+            .filter(|(open, _)| *open == field)
+            .map(|(_, index)| index);
+        let open = highlighted.is_some();
+        let width = px(216.0);
+        let mut control = div().relative().w(width).flex_shrink_0();
+        if let Some(index) = highlighted {
+            let menu = div()
+                .w(width)
+                .occlude()
+                .p(px(4.0))
+                .rounded(px(6.0))
+                .bg(theme.flyout_bg)
+                .border_1()
+                .border_color(theme.flyout_border)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.settings_menu = None;
+                    cx.notify();
+                }))
+                .children(
+                    choices
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(i, (title, value))| {
+                            div()
+                                .id((id, i))
+                                .h(px(32.0))
+                                .px(px(8.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(13.0))
+                                .text_color(theme.text_primary)
+                                .when(i == index, |el| el.bg(theme.nav_selected_bg))
+                                .hover(move |s| s.bg(theme.nav_hover_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_choice(value, cx);
+                                }))
+                                .child(title)
+                                .when(i == selected, |el| {
+                                    el.child(
+                                        div()
+                                            .font_family(caption_icon_font())
+                                            .text_color(theme.accent)
+                                            .child("\u{E73E}"),
+                                    )
+                                })
+                        }),
+                );
+            control = control.child(
+                deferred(
+                    gpui::anchored()
+                        .offset(point(px(0.0), px(38.0)))
+                        .child(menu),
+                )
+                .with_priority(20),
+            );
+        }
+
+        let trigger = div()
+            .id(id)
+            .focusable()
+            .tab_stop(true)
+            .focus(move |style| style.border_color(theme.accent))
+            .w_full()
+            .h(px(34.0))
+            .px(px(11.0))
+            .rounded(px(4.0))
+            .bg(theme.control_bg)
+            .hover(move |s| s.bg(theme.control_hover))
+            .border_1()
+            .border_color(if open {
+                theme.accent
+            } else {
+                theme.control_border
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(13.0))
+            .text_color(theme.text_primary)
+            .cursor_pointer()
+            .child(choices[selected].0)
+            .child(
+                div()
+                    .font_family(caption_icon_font())
+                    .text_size(px(10.0))
+                    .text_color(theme.text_secondary)
+                    .child(if open { "\u{E70E}" } else { "\u{E70D}" }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.settings_menu = (!open).then_some((field, selected));
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                let index = highlighted.unwrap_or(selected);
+                match event.keystroke.key.as_str() {
+                    "up" => this.settings_menu = Some((field, index.saturating_sub(1))),
+                    "down" => {
+                        this.settings_menu = Some((field, (index + 1).min(choices.len() - 1)))
+                    }
+                    "enter" | "space" if open => this.apply_choice(choices[index].1, cx),
+                    "enter" | "space" => this.settings_menu = Some((field, selected)),
+                    "escape" if open => this.settings_menu = None,
+                    "tab" if open => {
+                        this.settings_menu = None;
+                        cx.notify();
+                        return;
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+
+        control.child(trigger)
+    }
+
+    fn settings_section(
+        &self,
+        section: SettingsSection,
+        theme: FluentTheme,
+        rows: impl IntoIterator<Item = gpui::Div>,
+    ) -> gpui::Div {
+        let (icon, title) = section.heading();
+        let mut card = fluent_card(theme).py(px(0.0)).flex().flex_col();
+        for (index, row) in rows.into_iter().enumerate() {
+            card = card.child(
+                row.py(px(12.0))
+                    .when(index > 0, |el| el.border_t_1().border_color(theme.divider)),
+            );
+        }
+        if let Some((source, message, is_error)) = &self.settings_feedback
+            && *source == section
+        {
+            card = card.child(div().pb(px(12.0)).child(fluent_status_infobar(
+                message.clone(),
+                *is_error,
+                theme,
+            )));
+        }
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .font_family(caption_icon_font())
+                            .text_size(px(16.0))
+                            .text_color(theme.accent)
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    ),
+            )
+            .child(card)
+    }
+
     fn render_settings_page(
-        &mut self,
+        &self,
         theme: FluentTheme,
         layout: ResponsiveLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let global_on = self.engine.is_global_enabled();
+        let palette_on = self.engine.is_palette_enabled();
+        let transparent = is_transparency_enabled();
         let current_pref = get_theme_preference();
 
-        let mut theme_radios = div().flex().gap(px(12.0));
-        if layout.narrow_controls {
-            theme_radios = theme_radios.flex_col();
-        }
-        let theme_radios = theme_radios
-            .child(fluent_radio_option(
-                "theme-system",
-                ThemePreference::System.label(),
-                "Automático según tu sistema.",
-                current_pref == ThemePreference::System,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.set_appearance_pref(ThemePreference::System, cx);
+        let shortcuts = self.settings_section(
+            SettingsSection::Shortcuts,
+            theme,
+            [
+                settings_row(
+                    "Atajos activos",
+                    "Activa o pausa los atajos y las acciones al escribir en Windows.",
+                    fluent_toggle_switch(
+                        "settings-switch-global",
+                        global_on,
+                        if global_on { "Activado" } else { "Pausado" },
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_global_enabled(cx)),
+                    ),
+                    theme,
+                ),
+                settings_row(
+                    "Modo de coincidencia",
+                    match self.config.match_mode {
+                        MatchMode::WordStart => "Evita activaciones dentro de palabras. Los prefijos como «;» y «#» funcionan en cualquier posición.",
+                        MatchMode::Anywhere => "Permite activar atajos y acciones incluso dentro de una palabra.",
+                    },
+                    self.settings_select(SettingsField::Matching, theme, cx),
+                    theme,
+                ),
+                settings_row(
+                    "Tecla delimitadora",
+                    "Se usa al elegir «Tras delimitador» en un atajo o una acción.",
+                    self.settings_select(SettingsField::Delimiter, theme, cx),
+                    theme,
+                ),
+            ],
+        );
+
+        let general = self.settings_section(
+            SettingsSection::General,
+            theme,
+            [
+                settings_row(
+                    "Iniciar con Windows",
+                    "Abre Unir minimizado en la bandeja del sistema al iniciar sesión.",
+                    fluent_toggle_switch(
+                        "settings-switch-autostart",
+                        self.autostart_enabled,
+                        if self.autostart_enabled { "Activado" } else { "Desactivado" },
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_autostart(cx)),
+                    ),
+                    theme,
+                ),
+                settings_row(
+                    "Paleta rápida",
+                    "Pulsa Ctrl + Alt + Espacio para buscar atajos y acciones desde cualquier aplicación.",
+                    fluent_toggle_switch(
+                        "settings-switch-palette",
+                        palette_on,
+                        if palette_on { "Activada" } else { "Desactivada" },
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_palette_enabled(cx)),
+                    ),
+                    theme,
+                ),
+            ],
+        );
+
+        let limit_hint = "Máximo de caracteres por línea. Usa 0 para quitar el límite.";
+        let formatting = self.settings_section(
+            SettingsSection::Formatting,
+            theme,
+            [
+                settings_row(
+                    "SQL_IN_LIST",
+                    limit_hint,
+                    div().w(px(130.0)).child(self.sql_in_list_max_input.clone()),
+                    theme,
+                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(settings_row(
+                        "TO_LINE",
+                        limit_hint,
+                        div().w(px(130.0)).child(self.to_line_max_input.clone()),
+                        theme,
+                    ))
+                    .child(fluent_checkbox(
+                        "settings-checkbox-toline-separator",
+                        self.config.action_format.to_line_trailing_comma,
+                        "Agregar el separador antes de cada salto de línea",
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_to_line_trailing_comma(cx)),
+                    )),
+            ],
+        );
+
+        let sequential_paste = self.settings_section(
+            SettingsSection::SequentialPaste,
+            theme,
+            [
+                settings_row(
+                    "Al finalizar la lista",
+                    "En PASTE_ONE_BY_ONE, cada nueva copia reinicia el recorrido, aunque copies la misma lista.",
+                    self.settings_select(SettingsField::EndOfList, theme, cx),
+                    theme,
+                ),
+                settings_row(
+                    "Tecla automática después de pegar",
+                    "Unir pulsa esta tecla después de pegar cada elemento.",
+                    self.settings_select(SettingsField::AfterPaste, theme, cx),
+                    theme,
+                ),
+            ],
+        );
+
+        let theme_radios = div()
+            .flex()
+            .gap(px(8.0))
+            .when(layout.narrow_controls, |el| el.flex_col())
+            .children(
+                [
+                    (
+                        "theme-system",
+                        ThemePreference::System,
+                        "Sigue el tema de Windows.",
+                    ),
+                    ("theme-light", ThemePreference::Light, "Usa fondos claros."),
+                    ("theme-dark", ThemePreference::Dark, "Usa fondos oscuros."),
+                ]
+                .into_iter()
+                .map(|(id, preference, hint)| {
+                    fluent_radio_option(
+                        id,
+                        preference.label(),
+                        hint,
+                        current_pref == preference,
+                        theme,
+                        cx.listener(move |this, _, _, cx| this.set_appearance_pref(preference, cx)),
+                    )
                 }),
-            ))
-            .child(fluent_radio_option(
-                "theme-light",
-                ThemePreference::Light.label(),
-                "Estilo claro de Windows 11.",
-                current_pref == ThemePreference::Light,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.set_appearance_pref(ThemePreference::Light, cx);
-                }),
-            ))
-            .child(fluent_radio_option(
-                "theme-dark",
-                ThemePreference::Dark.label(),
-                "Estilo oscuro de Windows 11.",
-                current_pref == ThemePreference::Dark,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.set_appearance_pref(ThemePreference::Dark, cx);
-                }),
-            ));
+            );
+        let appearance = self.settings_section(
+            SettingsSection::Appearance,
+            theme,
+            [
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(fluent_field_label("Tema", theme))
+                    .child(theme_radios),
+                settings_row(
+                    "Efectos de transparencia",
+                    "Muestra un fondo translúcido en Unir y en la paleta rápida.",
+                    fluent_toggle_switch(
+                        "settings-switch-transparency",
+                        transparent,
+                        if transparent {
+                            "Activados"
+                        } else {
+                            "Desactivados"
+                        },
+                        theme,
+                        cx.listener(|this, _, window, cx| this.toggle_transparency(window, cx)),
+                    ),
+                    theme,
+                ),
+            ],
+        );
+
+        let files = self.settings_section(
+            SettingsSection::Files,
+            theme,
+            [
+                settings_row(
+                    "Configuración actual",
+                    "Abre la carpeta de ajustes o copia la configuración al portapapeles.",
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(fluent_standard_button(
+                            "btn-open-settings-folder",
+                            "Abrir carpeta",
+                            theme,
+                            cx.listener(|this, _, _, cx| this.open_settings_folder(cx)),
+                        ))
+                        .child(fluent_standard_button(
+                            "btn-copy-current-json",
+                            "Copiar JSON",
+                            theme,
+                            cx.listener(|this, _, _, cx| this.copy_current_json(cx)),
+                        )),
+                    theme,
+                ),
+                settings_row(
+                    "Importar desde Ohana",
+                    "Agrega los atajos de Ohana y actualiza los que tengan el mismo trigger.",
+                    fluent_accent_button(
+                        "btn-load-ohana-config",
+                        "Importar atajos",
+                        theme,
+                        cx.listener(|this, _, _, cx| this.load_ohana_config(cx)),
+                    ),
+                    theme,
+                ),
+            ],
+        );
 
         div()
             .relative()
@@ -2610,6 +3311,12 @@ impl UnirApp {
             .child(
                 div()
                     .id("settings-page-scroll")
+                    .when(self.settings_menu.is_some(), |el| {
+                        el.on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                            this.settings_menu = None;
+                            cx.notify();
+                        }))
+                    })
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
@@ -2619,391 +3326,23 @@ impl UnirApp {
                     .px(px(layout.page_pad))
                     .pb(px(layout.page_pad))
                     .pt(px(if layout.top_nav { layout.page_pad } else { 4.0 }))
-                    .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .pb(px(2.0))
+                    .gap(px(if layout.narrow_controls { 16.0 } else { 20.0 }))
                     .child(
                         div()
-                            .text_size(if layout.narrow_controls {
-                                px(18.0)
-                            } else {
-                                px(22.0)
-                            })
+                            .flex_shrink_0()
+                            .text_size(px(if layout.narrow_controls { 18.0 } else { 22.0 }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
                             .child("Ajustes"),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(theme.text_secondary)
-                            .child("Preferencias generales y apariencia."),
-                    ),
-            )
-            // Card 1: Global Engine Toggle
-            .child(
-                fluent_card(theme)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("Atajos activos"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Activa o pausa los atajos en todo Windows."),
-                            ),
-                    )
-                    .child(fluent_toggle_switch(
-                        "settings-switch-global",
-                        global_on,
-                        if global_on { "Activado" } else { "Pausado" },
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_global_enabled(cx);
-                        }),
-                    )),
-            )
-            // Card 2: Floating Quick Palette Toggle
-            .child({
-                let palette_on = self.engine.is_palette_enabled();
-                fluent_card(theme)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("Paleta rápida (Ctrl + Alt + Espacio)"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Abre el buscador flotante desde cualquier aplicación."),
-                            ),
-                    )
-                    .child(fluent_toggle_switch(
-                        "settings-switch-palette",
-                        palette_on,
-                        if palette_on { "Activado" } else { "Desactivado" },
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_palette_enabled(cx);
-                        }),
-                    ))
-            })
-            // Card 3: Autostart Toggle
-            .child(
-                fluent_card(theme)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("Inicio automático con Windows"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Inicia Unir minimizado en la bandeja del sistema al encender tu PC."),
-                            ),
-                    )
-                    .child(fluent_toggle_switch(
-                        "settings-switch-autostart",
-                        self.autostart_enabled,
-                        if self.autostart_enabled {
-                            "Activado"
-                        } else {
-                            "Desactivado"
-                        },
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_autostart(cx);
-                        }),
-                    )),
-            )
-            // Card 3: Transparency Effects Toggle (Windows 11 style)
-            .child({
-                let trans_on = is_transparency_enabled();
-                fluent_card(theme)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("Efectos de transparencia"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Muestra las ventanas con fondo translúcido."),
-                            ),
-                    )
-                    .child(fluent_toggle_switch(
-                        "settings-switch-transparency",
-                        trans_on,
-                        if trans_on { "Activado" } else { "Desactivado" },
-                        theme,
-                        cx.listener(|this, _, window, cx| {
-                            this.toggle_transparency(window, cx);
-                        }),
-                    ))
-            })
-            // Card 4: Appearance selector
-            .child(
-                fluent_card(theme)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("Tema"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Usa el tema de Windows o elige Claro u Oscuro."),
-                            ),
-                    )
-                    .child(theme_radios),
-            )
-            // Card 5: SQL_IN_LIST line wrap limit
-            .child(
-                fluent_card(theme)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("SQL_IN_LIST"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Caracteres máximos por línea (0 = sin límite)."),
-                            ),
-                    )
-                    .child(div().w(px(130.0)).child(self.sql_in_list_max_input.clone())),
-            )
-            // Card 6: TO_LINE line wrap limit & trailing comma option
-            .child(
-                fluent_card(theme)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(200.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child("TO_LINE"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_secondary)
-                                            .child("Caracteres máximos por línea (0 = sin límite)."),
-                                    ),
-                            )
-                            .child(div().w(px(130.0)).child(self.to_line_max_input.clone())),
-                    )
-                    .child(fluent_checkbox(
-                        "settings-checkbox-toline-comma",
-                        self.config.action_format.to_line_trailing_comma,
-                        "Terminar cada salto de línea con coma",
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_to_line_trailing_comma(cx);
-                        }),
-                    )),
-            )
-            // Card 7: Current configuration folder & copy
-            .child(
-                fluent_card(theme)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("Configuración actual"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Abre la carpeta o copia tu configuración."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(fluent_standard_button(
-                                "btn-open-settings-folder",
-                                "Ver actual",
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_settings_folder(cx);
-                                }),
-                            ))
-                            .child(fluent_standard_button(
-                                "btn-copy-current-json",
-                                "Copiar JSON",
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.copy_current_json(cx);
-                                }),
-                            )),
-                    ),
-            )
-            // Card 6: Load Ohana configuration
-            .child(
-                fluent_card(theme)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("Importar"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Importar tus ajustes guardados en otras aplicaciones"),
-                            ),
-                    )
-                    .child(fluent_accent_button(
-                        "btn-load-ohana-config",
-                        "Ohana",
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.load_ohana_config(cx);
-                        }),
-                    )),
-            )
-            .when_some(self.settings_feedback.clone(), |el, (msg, is_err)| {
-                el.child(fluent_status_infobar(msg, is_err, theme))
-            }),
+                    .children([
+                        shortcuts,
+                        general,
+                        formatting,
+                        sequential_paste,
+                        appearance,
+                        files,
+                    ]),
             )
             .child(fluent_scrollbar_overlay(self.settings_page_scroll.clone()))
     }
@@ -3749,6 +4088,43 @@ fn fluent_card(theme: FluentTheme) -> gpui::Div {
         .py(px(12.0))
 }
 
+fn settings_row(
+    title: &'static str,
+    description: &'static str,
+    control: impl IntoElement,
+    theme: FluentTheme,
+) -> gpui::Div {
+    // Wrap wide controls below their label before the description gets cramped.
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(240.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child(description),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
 fn fluent_nav_item(
     id: &'static str,
     label: &'static str,
@@ -3952,7 +4328,7 @@ fn fluent_toggle_switch(
 fn fluent_radio_option(
     id: &'static str,
     title: &'static str,
-    desc: &'static str,
+    desc: impl IntoElement,
     selected: bool,
     theme: FluentTheme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -4194,13 +4570,7 @@ fn main() {
         WindowBackgroundAppearance::Opaque
     };
 
-    let engine = Arc::new(EngineHandle::start(
-        config.snippets.clone(),
-        config.actions.clone(),
-        config.action_format,
-        config.global_enabled,
-        config.palette_enabled,
-    ));
+    let engine = Arc::new(EngineHandle::start(&config));
     let tray = Arc::new(TrayHandle::start(engine.global_enabled_flag()));
     let allow_quit = Arc::new(AtomicBool::new(false));
     let app_icons = AppIcons::load();
@@ -4234,6 +4604,7 @@ fn main() {
                 },
                 move |window, cx| {
                     let palette_hwnd = extract_hwnd(window);
+                    visibility::install_palette(palette_hwnd);
                     configure_palette_window(palette_hwnd);
                     hide_window(palette_hwnd);
                     engine_for_palette.set_palette_hwnd(palette_hwnd);
@@ -4283,9 +4654,9 @@ fn main() {
             },
             move |window, cx| {
                 let own_hwnd = extract_hwnd(window);
+                visibility::install_main(own_hwnd, !start_minimized);
                 apply_window_icon(own_hwnd);
                 engine_for_window.set_own_hwnd(own_hwnd);
-                tray_for_window.set_main_hwnd(own_hwnd);
 
                 if start_minimized {
                     hide_window(own_hwnd);
@@ -4314,6 +4685,7 @@ fn main() {
                         own_hwnd,
                         icons_for_window.clone(),
                         palette_window,
+                        window,
                         cx,
                     )
                 })

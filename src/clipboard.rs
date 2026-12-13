@@ -3,8 +3,8 @@ use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 
@@ -20,17 +20,24 @@ fn open_clipboard_with_retry() -> bool {
     false
 }
 
-pub fn get_clipboard_text() -> Option<String> {
-    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_err() {
-        return None;
-    }
+pub struct ClipboardSnapshot {
+    pub text: Option<String>,
+    pub revision: u32,
+}
 
+pub fn clipboard_revision() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+pub fn read_clipboard() -> Option<ClipboardSnapshot> {
     if !open_clipboard_with_retry() {
         return None;
     }
 
-    let result = unsafe {
-        let handle = GetClipboardData(CF_UNICODETEXT).ok();
+    unsafe {
+        let handle = IsClipboardFormatAvailable(CF_UNICODETEXT)
+            .ok()
+            .and_then(|_| GetClipboardData(CF_UNICODETEXT).ok());
         let text = handle.and_then(|h| {
             let hglobal = HGLOBAL(h.0);
             let locked = GlobalLock(hglobal) as *const u16;
@@ -46,36 +53,36 @@ pub fn get_clipboard_text() -> Option<String> {
             let _ = GlobalUnlock(hglobal);
             Some(s)
         });
+        let revision = clipboard_revision();
         let _ = CloseClipboard();
-        text
-    };
-
-    result
+        Some(ClipboardSnapshot { text, revision })
+    }
 }
 
-pub fn set_clipboard_text(text: &str) -> bool {
+/// Check under the clipboard lock so a new copy wins over a pending restore.
+pub fn replace_clipboard_text(expected: u32, text: &str) -> Option<u32> {
     if !open_clipboard_with_retry() {
-        return false;
+        return None;
     }
 
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
-    let ok = unsafe {
-        if EmptyClipboard().is_err() {
+    unsafe {
+        if clipboard_revision() != expected || EmptyClipboard().is_err() {
             let _ = CloseClipboard();
-            return false;
+            return None;
         }
 
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
             let _ = CloseClipboard();
-            return false;
+            return None;
         };
 
         let locked = GlobalLock(hmem) as *mut u16;
         if locked.is_null() {
             let _ = CloseClipboard();
-            return false;
+            return None;
         }
 
         ptr::copy_nonoverlapping(wide.as_ptr(), locked, wide.len());
@@ -83,8 +90,6 @@ pub fn set_clipboard_text(text: &str) -> bool {
 
         let set_res = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
         let _ = CloseClipboard();
-        set_res.is_ok()
-    };
-
-    ok
+        set_res.ok().map(|_| clipboard_revision())
+    }
 }
