@@ -1,7 +1,9 @@
 use crate::engine::SharedEngineFlag;
+use crate::visibility;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Instant;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, WPARAM,
@@ -93,14 +95,13 @@ fn wake_existing_instance() {
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrayCommand {
-    ShowWindow,
+    ShowWindow(Instant),
     ToggleEnabled,
     Quit,
 }
 
 struct TrayShared {
     tx: flume::Sender<TrayCommand>,
-    main_hwnd: AtomicIsize,
     tray_hwnd: AtomicIsize,
     engine_flag: Arc<SharedEngineFlag>,
     pending_notice: Mutex<(String, String)>,
@@ -118,7 +119,6 @@ impl TrayHandle {
         let (tx, rx) = flume::unbounded::<TrayCommand>();
         let shared = Arc::new(TrayShared {
             tx,
-            main_hwnd: AtomicIsize::new(0),
             tray_hwnd: AtomicIsize::new(0),
             engine_flag,
             pending_notice: Mutex::new((String::new(), String::new())),
@@ -135,10 +135,6 @@ impl TrayHandle {
             .expect("No se pudo iniciar el hilo de la bandeja del sistema");
 
         Self { shared, rx }
-    }
-
-    pub fn set_main_hwnd(&self, hwnd: isize) {
-        self.shared.main_hwnd.store(hwnd, Ordering::SeqCst);
     }
 
     pub fn receiver(&self) -> flume::Receiver<TrayCommand> {
@@ -186,6 +182,7 @@ impl TrayHandle {
 
 pub fn hide_window(hwnd: isize) {
     if hwnd != 0 {
+        visibility::set_requested(hwnd, false);
         unsafe {
             let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
         }
@@ -235,6 +232,7 @@ pub fn focus_hwnd_only(hwnd: isize) {
 
 pub fn show_and_focus_window(hwnd: isize) {
     if hwnd != 0 {
+        visibility::set_requested(hwnd, true);
         unsafe {
             let h = HWND(hwnd as *mut _);
             let _ = ShowWindow(h, SW_SHOW);
@@ -295,6 +293,7 @@ pub fn show_palette_on_active_monitor(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
+    visibility::set_requested(hwnd, true);
     unsafe {
         let h = HWND(hwnd as *mut _);
         let mut cursor = POINT::default();
@@ -487,9 +486,7 @@ unsafe extern "system" fn tray_wnd_proc(
     match msg {
         WM_SHOW_EXISTING => {
             if let Some(shared) = TRAY_SHARED.get() {
-                let main_hwnd = shared.main_hwnd.load(Ordering::SeqCst);
-                show_and_focus_window(main_hwnd);
-                let _ = shared.tx.send(TrayCommand::ShowWindow);
+                let _ = shared.tx.send(TrayCommand::ShowWindow(Instant::now()));
             }
             LRESULT(0)
         }
@@ -509,9 +506,7 @@ unsafe extern "system" fn tray_wnd_proc(
             let event = (lparam.0 as u32) & 0xFFFF;
             if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                 if let Some(shared) = TRAY_SHARED.get() {
-                    let main_hwnd = shared.main_hwnd.load(Ordering::SeqCst);
-                    show_and_focus_window(main_hwnd);
-                    let _ = shared.tx.send(TrayCommand::ShowWindow);
+                    let _ = shared.tx.send(TrayCommand::ShowWindow(Instant::now()));
                 }
             } else if event == WM_RBUTTONUP {
                 unsafe { show_context_menu(hwnd) };
@@ -523,9 +518,7 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Some(shared) = TRAY_SHARED.get() {
                 match cmd {
                     CMD_OPEN => {
-                        let main_hwnd = shared.main_hwnd.load(Ordering::SeqCst);
-                        show_and_focus_window(main_hwnd);
-                        let _ = shared.tx.send(TrayCommand::ShowWindow);
+                        let _ = shared.tx.send(TrayCommand::ShowWindow(Instant::now()));
                     }
                     CMD_TOGGLE => {
                         let _ = shared.tx.send(TrayCommand::ToggleEnabled);

@@ -20,7 +20,7 @@ impl ThemePreference {
 
     pub fn label(self) -> &'static str {
         match self {
-            ThemePreference::System => "Usar configuración de Windows",
+            ThemePreference::System => "Sistema",
             ThemePreference::Light => "Claro",
             ThemePreference::Dark => "Oscuro",
         }

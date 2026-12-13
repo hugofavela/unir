@@ -16,6 +16,7 @@ use crate::tray::{
     ensure_palette_focus, focus_hwnd_only, hide_window, is_window_visible,
     show_palette_on_active_monitor,
 };
+use crate::visibility::palette_requested;
 
 actions!(unir_palette, [PaletteDismiss]);
 
@@ -39,7 +40,6 @@ pub struct PaletteView {
     app_icon: Arc<Image>,
     palette_hwnd: isize,
     target_hwnd: isize,
-    visible: bool,
     opened_at: Instant,
     focus_handle: FocusHandle,
     search_input: Entity<TextInput>,
@@ -73,13 +73,12 @@ impl PaletteView {
         // Ensure search input always gets focus on activation, and auto-dismiss when clicking outside
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                if this.visible {
+                if palette_requested() {
                     let input_focus = this.search_input.read(cx).focus_handle(cx);
                     window.focus(&input_focus);
                     cx.notify();
                 }
-            } else if this.visible && this.opened_at.elapsed() > Duration::from_millis(260) {
-                this.visible = false;
+            } else if palette_requested() && this.opened_at.elapsed() > Duration::from_millis(260) {
                 hide_window(this.palette_hwnd);
                 cx.notify();
             }
@@ -91,7 +90,6 @@ impl PaletteView {
             app_icon,
             palette_hwnd,
             target_hwnd: 0,
-            visible: false,
             opened_at: Instant::now(),
             focus_handle: cx.focus_handle(),
             search_input,
@@ -106,7 +104,7 @@ impl PaletteView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.visible && is_window_visible(self.palette_hwnd) {
+        if palette_requested() && is_window_visible(self.palette_hwnd) {
             if self.opened_at.elapsed() < Duration::from_millis(220) {
                 return;
             }
@@ -119,7 +117,6 @@ impl PaletteView {
         }
 
         self.selected_index = 0;
-        self.visible = true;
         self.opened_at = Instant::now();
         self.scroll_state.handle.set_offset(point(px(0.0), px(0.0)));
         self.search_input
@@ -143,7 +140,7 @@ impl PaletteView {
                 let _ = cx.update(|window, cx| {
                     if let Some(view) = entity.upgrade() {
                         view.update(cx, |this, cx| {
-                            if this.visible
+                            if palette_requested()
                                 && this.opened_at == opened_at
                                 && is_window_visible(palette_hwnd)
                             {
@@ -161,7 +158,6 @@ impl PaletteView {
     }
 
     pub fn hide_silently(&mut self, cx: &mut Context<Self>) {
-        self.visible = false;
         hide_window(self.palette_hwnd);
         cx.notify();
     }
@@ -172,7 +168,6 @@ impl PaletteView {
     }
 
     fn hide_and_restore(&mut self, cx: &mut Context<Self>) {
-        self.visible = false;
         hide_window(self.palette_hwnd);
         if self.target_hwnd != 0 && self.target_hwnd != self.palette_hwnd {
             focus_hwnd_only(self.target_hwnd);
@@ -215,7 +210,6 @@ impl PaletteView {
     }
 
     fn confirm_entry(&mut self, entry: PaletteEntry, cx: &mut Context<Self>) {
-        self.visible = false;
         hide_window(self.palette_hwnd);
         match entry {
             PaletteEntry::Snippet(snippet) => {
@@ -285,24 +279,12 @@ impl Render for PaletteView {
 
         let selected_preview = items.get(selected_idx).map(|entry| match entry {
             PaletteEntry::Snippet(s) => {
-                if s.mode == ExpandMode::JOIN_ROWS {
-                    let sep = if s.replacement.is_empty() {
-                        ","
-                    } else {
-                        &s.replacement
-                    };
-                    format!(
-                        "Unirá las filas del portapapeles con separador '{}'",
-                        sep.replace('\n', "\\n")
-                    )
+                let one_line = s.replacement.replace('\n', " ↵ ");
+                if one_line.chars().count() > 74 {
+                    let cut: String = one_line.chars().take(74).collect();
+                    format!("{cut}…")
                 } else {
-                    let one_line = s.replacement.replace('\n', " ↵ ");
-                    if one_line.chars().count() > 74 {
-                        let cut: String = one_line.chars().take(74).collect();
-                        format!("{cut}…")
-                    } else {
-                        one_line
-                    }
+                    one_line
                 }
             }
             PaletteEntry::Action(a) => {
@@ -320,14 +302,7 @@ impl Render for PaletteView {
                 let (trigger, preview, badge_label, badge_bg, badge_fg, uses_val, uses_cur) =
                     match entry {
                         PaletteEntry::Snippet(snippet) => {
-                            let preview = if snippet.mode == ExpandMode::JOIN_ROWS {
-                                let sep = if snippet.replacement.is_empty() {
-                                    ","
-                                } else {
-                                    &snippet.replacement
-                                };
-                                format!("Separador: '{}'", sep.replace('\n', "\\n"))
-                            } else {
+                            let preview = {
                                 let one_line = snippet.replacement.replace('\n', " ↵ ");
                                 if one_line.chars().count() > 48 {
                                     let cut: String = one_line.chars().take(48).collect();
@@ -343,14 +318,11 @@ impl Render for PaletteView {
                                 ExpandMode::WRITING => {
                                     (theme.badge_writing_bg, theme.badge_writing_fg)
                                 }
-                                ExpandMode::JOIN_ROWS => {
-                                    (theme.badge_join_bg, theme.badge_join_fg)
-                                }
                             };
                             (
                                 snippet.trigger.clone(),
                                 preview,
-                                snippet.mode.short_label(),
+                                snippet.mode.code_name(),
                                 bg,
                                 fg,
                                 snippet.uses_dynamic_value(),
